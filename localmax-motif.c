@@ -10,10 +10,12 @@
 
 #define MAX(x, y) ((x) > (y) ? (x) : (y))
 
-/* VERSION 0.2, 13 Jan 2025   part of AUTOSEED code modified to enable bitstream input (sequences of arbitrary length)   */
-/* bitstream and multithreaded code written with assistance from Claude 3.5 Sonnet and ChatGPT4 and o1                   */
-/* Debugged manually by J Taipale as bit shifting is not their forte                                                     */
-/* Compile with clang -march=native -ffast-math -O3 -o localmax_motif localmax_motif.c                             */
+/* VERSION 0.21, 01 Dec 2026   part of AUTOSEED code modified to enable bitstream input (sequences of arbitrary length)       */
+/* bitstream and multithreaded code written with assistance from Claude 3.5 Sonnet and ChatGPT4 and o1                        */
+/* Debugged manually by J Taipale as bit shifting is not their forte                                                          */
+/* Compile with clang -march=native -ffast-math -O3 -o localmax-motif localmax-motif.c -lpthread -lm                          */
+/* BUG FIX 2026-12-01: .enrichment was uninitialized; garbage lambda could disable background correction in motif generation  */
+/* Bug found & fixed by Claude Opus 5.5 Medium, thanks                                                                        */
 
 /* GLOBAL VARIABLES */
 uint64_t mask_ULL[42][42];   /* PRIMARY mask_ULL FOR EACH SEPARATE NUCLEOTIDE */
@@ -115,6 +117,7 @@ short int counter2;
 strcpy ((*i).name, name);
 (*i).width = width;
 (*i).max_counts = initial_value;
+(*i).enrichment = 0;
 (*i).incidence = malloc(sizeof(double *) * 5 + 5);
 for (counter = 0; counter < 5; counter++)
 {

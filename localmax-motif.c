@@ -10,12 +10,10 @@
 
 #define MAX(x, y) ((x) > (y) ? (x) : (y))
 
-/* VERSION 0.21, 01 Dec 2026   part of AUTOSEED code modified to enable bitstream input (sequences of arbitrary length)       */
-/* bitstream and multithreaded code written with assistance from Claude 3.5 Sonnet and ChatGPT4 and o1                        */
-/* Debugged manually by J Taipale as bit shifting is not their forte                                                          */
-/* Compile with clang -march=native -ffast-math -O3 -o localmax-motif localmax-motif.c -lpthread -lm                          */
-/* BUG FIX 2026-12-01: .enrichment was uninitialized; garbage lambda could disable background correction in motif generation  */
-/* Bug found & fixed by Claude Opus 5.5 Medium, thanks                                                                        */
+/* VERSION 0.2, 13 Jan 2025   part of AUTOSEED code modified to enable bitstream input (sequences of arbitrary length)   */
+/* bitstream and multithreaded code written with assistance from Claude 3.5 Sonnet and ChatGPT4 and o1                   */
+/* Debugged manually by J Taipale as bit shifting is not their forte                                                     */
+/* Compile with clang -march=native -ffast-math -O3 -o localmax_motif localmax_motif.c                             */
 
 /* GLOBAL VARIABLES */
 uint64_t mask_ULL[42][42];   /* PRIMARY mask_ULL FOR EACH SEPARATE NUCLEOTIDE */
@@ -63,6 +61,7 @@ typedef struct PWMConsumerArgs {
     LineBuffer* buffer;
     struct normalized_pwm* signal_pwm;        // Input PWM for finding matches
     struct normalized_pwm* background_pwm;     // Input background PWM for corrections
+    int background_correction;                 /* FIX B: 0 = -noback, skip the correction */
     struct count_pwm* signal_output_pwm;      // Output PWM for signal counts
     struct count_pwm* background_output_pwm;   // Output PWM for background counts
     double cutoff;
@@ -115,9 +114,9 @@ short int counter;
 short int counter2;
 (*i).name = malloc(1000);
 strcpy ((*i).name, name);
+(*i).enrichment = 0;   /* FIX: was left uninitialized; read later as a user-supplied lambda */
 (*i).width = width;
 (*i).max_counts = initial_value;
-(*i).enrichment = 0;
 (*i).incidence = malloc(sizeof(double *) * 5 + 5);
 for (counter = 0; counter < 5; counter++)
 {
@@ -645,10 +644,10 @@ static inline int check_kmer(
     if (background_subtraction) {
         if (scale_factor >= 1.0) {
             background = smooth_kmer_counts(results, 0, compared_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction);
-            kmer2_incidence -= background * (long int)scale_factor;
+            kmer2_incidence -= (long int)(background * scale_factor + 0.5);   /* FIX D: was (long int)scale_factor */
         } else {
             background = smooth_kmer_counts(results, 0, compared_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction);
-            kmer2_incidence = kmer2_incidence * (long int)(1.0/scale_factor) - background;
+            kmer2_incidence = (long int)(kmer2_incidence / scale_factor + 0.5) - background;   /* FIX D */
         }
     }
     
@@ -690,11 +689,12 @@ short int Localmax(long int *****results, short int file_number, short int curre
         if (scale_factor >= 1.0) {
             long int background = smooth_kmer_counts(results, 0, current_kmer, current_kmer_length, current_gap_position, current_gap_length, 1);
             kmer1_incidence = smooth_kmer_counts(results, file_number, current_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction)
-                             - background * (long int)scale_factor;
+                             - (long int)(background * scale_factor + 0.5);   /* FIX D */
         } else {
             long int background = smooth_kmer_counts(results, 0, current_kmer, current_kmer_length, current_gap_position, current_gap_length, 1);
             kmer1_incidence = smooth_kmer_counts(results, file_number, current_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction)
-                             * (long int)(1.0/scale_factor) - background;
+                             ;
+            kmer1_incidence = (long int)(kmer1_incidence / scale_factor + 0.5) - background;   /* FIX D */
         }
     } else {
         kmer1_incidence = smooth_kmer_counts(results, file_number, current_kmer, current_kmer_length, current_gap_position, current_gap_length, background_subtraction);
@@ -1431,7 +1431,7 @@ void GenerateMask ()
     short int position;
     short int current_kmer_length;
     /* PRIMARY mask_ULL FOR EACH SEPARATE NUCLEOTIDE */
-    for (mask_ULL[1][0] = 3ULL, counter = 0; counter < Nlength; counter++) mask_ULL[1][counter+1] = mask_ULL[1][counter] << 2;
+    for (mask_ULL[1][0] = 3ULL, counter = 0; counter < 31; counter++) mask_ULL[1][counter+1] = mask_ULL[1][counter] << 2;   /* FIX G: fill the whole usable row, not just Nlength */
     /* GENERATES mask_ULLS FOR EXTRACTION OF EACH KMER STRING */
     for(current_kmer_length = 2; current_kmer_length <= Nlength; current_kmer_length++)
     {
@@ -1596,6 +1596,7 @@ void count_kmers(uint64_t *results, uint64_t *bitstream, size_t sequence_length,
     uint64_t main_reg = 0;
     uint64_t source_reg = 0;
     const int shift_amount = 2;
+    if (sequence_length < kmer_length + gap_length) return;   /* FIX E: size_t underflow -> endless loop */
     size_t total_kmers = sequence_length - kmer_length + 1 - gap_length;
     size_t counted_kmers = 0;
     size_t incoming_bits;
@@ -2036,6 +2037,7 @@ void print_kmer_statistics(uint64_t***** results, int file_number, int kmer_leng
 void* producer(void* arg) {
     LineBuffer* buffer = (LineBuffer*)arg;
     char line[1024];
+    size_t skipped_too_long = 0;   /* FIX F */
     time_t last_print = time(NULL);
     
     while (fgets(line, sizeof(line), buffer->file)) {
@@ -2050,6 +2052,7 @@ void* producer(void* arg) {
         
         // Skip if line is empty after trimming
         if (len == 0) continue;
+        if (len > MAX_SEQ_LEN) { skipped_too_long++; continue; }   /* FIX F: bitstreams hold MAX_SEQ_LEN bases */
         
         pthread_mutex_lock(&buffer->mutex);
         
@@ -2073,6 +2076,8 @@ void* producer(void* arg) {
         pthread_mutex_unlock(&buffer->mutex);
     }
     
+    if (skipped_too_long) fprintf(stderr, "\nWarning: skipped %zu read(s) longer than MAX_SEQ_LEN (%d)\n",
+                                  skipped_too_long, MAX_SEQ_LEN);   /* FIX F */
     pthread_mutex_lock(&buffer->mutex);
     buffer->finished = 1;
     pthread_cond_broadcast(&buffer->not_empty);
@@ -2100,6 +2105,9 @@ void* PWM_generator_consumer(void* arg) {
    // Allocate thread-local bitstreams
    uint64_t* local_bitstream = (uint64_t*)calloc(num_blocks, sizeof(uint64_t));
    uint64_t* local_temp_bitstream = (uint64_t*)calloc(num_blocks, sizeof(uint64_t));
+   /* FIX A: dedicated scratch for Multinomial_add_to_pwm_from_bitstream, which overwrites whatever
+      buffer it is given as temp_bitstream; previously that was the other strand's bitstream */
+   uint64_t* local_scratch = (uint64_t*)calloc(num_blocks, sizeof(uint64_t));
    if (!local_bitstream || !local_temp_bitstream) {
        fprintf(stderr, "Failed to allocate thread-local bitstreams\n");
        free(local_bitstream);
@@ -2118,7 +2126,7 @@ void* PWM_generator_consumer(void* arg) {
                pthread_mutex_unlock(&buffer->mutex);
                
                // Calculate enrichment before returning - do this only once when processing is finished
-               if (buffer->file_index == 1) { // Only do this once in signal file processing
+               if (buffer->file_index == 1 && args->background_correction) { // FIX B: honour -noback
                    size_t kmer_count_size = (1ULL << (2 * kmer_length));
                    
                    // Calculate total counts for normalization
@@ -2304,7 +2312,7 @@ void* PWM_generator_consumer(void* arg) {
                    matches.score[i],
                    args->cutoff,
                    local_bitstream,
-                   local_temp_bitstream,
+                   local_scratch,            /* FIX A: was local_temp_bitstream (the RC) */
                    seq_length,
                    args->background_pwm);
            }
@@ -2329,7 +2337,7 @@ void* PWM_generator_consumer(void* arg) {
                    matches.score[i],
                    args->cutoff,
                    local_temp_bitstream,
-                   local_bitstream,  // Note: bitstreams are swapped here
+                   local_scratch,            /* FIX A: was local_bitstream (the forward strand) */
                    seq_length,
                    args->background_pwm);
            }
@@ -2338,6 +2346,7 @@ void* PWM_generator_consumer(void* arg) {
    
    free(local_bitstream);
    free(local_temp_bitstream);
+   free(local_scratch);
    return NULL;
 }
 
@@ -2549,6 +2558,13 @@ int main(int argc, char* argv[]) {
         multinomial = atoi(argv[4]);
         lambda = (argc > 5 && argv[5][0] != '-') ? atof(argv[5]) : 0.0;
         strncpy(seed, argv[3], 20);
+        seed[20] = '\0';   /* FIX G: strncpy leaves no terminator when argv[3] is 20+ characters */
+        if (2 * FLANK_WIDTH + (short int)strlen(seed) > 31) {   /* FIX G: belt and braces, the cap above keeps this under 31 */
+            fprintf(stderr, "Error: seed of %zu bases needs mask position %d, over the 31 a 64-bit register holds;\n"
+                            "       use a seed of at most %d bases (FLANK_WIDTH is %d).\n",
+                    strlen(seed), 2 * FLANK_WIDTH + (int)strlen(seed), 31 - 2 * FLANK_WIDTH, FLANK_WIDTH);
+            return 1;
+        }
         Iupac_to_pwm(&qp, seed);
         //printf("\nMotif generation started with multinomial %i and lambda = %f", multinomial, lambda);
         //fflush(stdout);
@@ -2611,6 +2627,7 @@ int main(int argc, char* argv[]) {
             pwm_args.buffer = &buffer;
             pwm_args.signal_pwm = &qp;
             pwm_args.background_pwm = NULL;  // Or appropriate background PWM if you have one
+            pwm_args.background_correction = background_correction;   /* FIX B */
             pwm_args.signal_output_pwm = &count_pwms[1];
             pwm_args.background_output_pwm = &count_pwms[0];
             pwm_args.cutoff = 0 - (double) multinomial - 0.0001;
@@ -2624,6 +2641,8 @@ int main(int argc, char* argv[]) {
                 // Initialize k-mer counting parameters
                 pwm_args.kmer_length = kmer_length;  // Use specified kmer length
                 pwm_args.signal_pwm->enrichment = cmd_lambda;    // Pass command-line lambda value
+                /* FIX: lambda is read from background_output_pwm->enrichment, so set it there too */
+                if (cmd_lambda != 0.0) pwm_args.background_output_pwm->enrichment = cmd_lambda;
                 
                 // Calculate size needed for k-mer counts arrays (4^k possible k-mers)
                 size_t kmer_count_size = 1ULL << (2 * pwm_args.kmer_length); // 4^k
